@@ -3,7 +3,9 @@ then press ON:
   - left pane:   live transcript from the microphone (Vosk + Whisper, on this PC)
   - right pane:  live translation (EnViT5 for English <-> Vietnamese, NLLB-200 for the rest, on this PC)
   - bottom pane: running key takeaways (Qwen2.5, on this PC)
-Only the Claude panel (questions about the session) uses the internet and a Claude login.
+Two modes (top bar): "on this PC" runs all of that offline; "Claude" lets Claude translate and write the
+takeaways (internet + login; listening still on this PC, and the local models take over if Claude fails).
+The Claude panel (questions about the session) always uses the internet and a Claude login.
 """
 
 import hashlib
@@ -38,8 +40,17 @@ from local_ai import AUTO, LANGS, lang_name
 
 # ---------------- Settings ----------------
 APP_NAME = "LiveTranslatorML"     # multilingual offline edition (own data folder, own build name)
-APP_VERSION = "2.1.0"             # shown in the title bar and used in the portable build's name
+APP_VERSION = "2.2.1"             # shown in the title bar and used in the portable build's name
 MODEL = os.environ.get("TRANSLATE_MODEL", "claude-opus-5-5")
+SUMMARY_MODEL = "claude-sonnet-5-5"   # takeaways are short notes: Sonnet writes them as well as Opus, cheaper
+# Working mode (top bar). On this PC: everything offline. Claude: Claude translates and writes the takeaways
+# (needs internet and a login); listening always runs on this PC. value: (translation model, thinking) or None
+MODE_LOCAL = "💻 Trên máy"
+MODES = {
+    MODE_LOCAL: None,
+    "☁ Claude Sonnet (nhanh)": ("claude-sonnet-5-5", {"type": "between_tools"}),
+    "☁ Claude Opus (hay nhất)": ("claude-opus-5-5", None),
+}
 # The login client waits at most 20 s for data. Chat sends whole documents, and Claude can read/think longer than that before the first word: give them more time.
 LONG_TIMEOUT = anthropic.Timeout(300.0, connect=15.0)
 # Live words come from Vosk (streaming); Whisper base.en then corrects each finished utterance.
@@ -1210,6 +1221,60 @@ def friendly_error(e):
     return f"Lỗi Claude: {str(e)[:160]}"
 
 
+def short_error(e):
+    """A few words for the translation pane: why this segment has no translation."""
+    s = str(e).lower()
+    if "credit balance" in s:
+        return "tài khoản API hết credit"
+    if isinstance(e, anthropic.AuthenticationError):
+        return "cần đăng nhập lại"
+    if isinstance(e, anthropic.RateLimitError) or "overloaded" in s:
+        return "Claude đang quá tải"
+    if isinstance(e, anthropic.APITimeoutError) or "timed out" in s:
+        return "Claude trả lời quá lâu"
+    if isinstance(e, anthropic.APIConnectionError):
+        return "mất kết nối mạng"
+    return "lỗi Claude"
+
+
+def claude_stream(client, system, prompt, effort, on_piece=None, model=None, thinking=None, max_tokens=4000):
+    """Stream a Claude reply; returns the full text. Retries once without the fallback option if rejected."""
+    messages = prompt if isinstance(prompt, list) else [{"role": "user", "content": prompt}]
+    for use_fallback in (True, False):
+        extra = {"output_config": {"effort": effort}}
+        if thinking:
+            extra["thinking"] = thinking
+        headers = None
+        if use_fallback and not (model or MODEL).startswith("claude-haiku"):   # Haiku has no fallback
+            extra["fallbacks"] = "default"
+            headers = FALLBACK_HEADERS
+        out = ""
+        try:
+            with client.messages.stream(model=model or MODEL, max_tokens=max_tokens, system=system,
+                                        messages=messages, extra_body=extra, extra_headers=headers) as stream:
+                for piece in stream.text_stream:
+                    out += piece
+                    if on_piece:
+                        on_piece(piece)
+            return out
+        except anthropic.BadRequestError as e:
+            if not use_fallback or out or "fallback" not in str(e).lower():
+                raise
+    return ""
+
+
+def _glossary_hits(matcher, text):
+    """Glossary entries that occur in `text`: "term = translation; ..." (for Claude's prompt)."""
+    if not matcher:
+        return ""
+    hits = {}
+    for m in matcher.rx.finditer(text):
+        t = matcher.lookup(m.group(0))
+        if t:
+            hits.setdefault(m.group(0).lower(), t)
+    return "; ".join(f"{k} = {v}" for k, v in list(hits.items())[:20])
+
+
 class Translator:
     """Translates each spoken segment on this PC (EnViT5 for English <-> Vietnamese, NLLB-200 for every other
     pair) as soon as the speaker pauses.
@@ -1223,7 +1288,8 @@ class Translator:
     def __init__(self, ui_q, src="en", tgt="vi"):
         from concurrent.futures import ThreadPoolExecutor
         self.ui_q = ui_q
-        self.pool = ThreadPoolExecutor(max_workers=2)
+        self.pool = ThreadPoolExecutor(max_workers=2)        # on this PC: the model translates one at a time
+        self.cloud_pool = ThreadPoolExecutor(max_workers=4)  # Claude: several segments at once (network waits)
         self.lock = threading.Lock()
         self.en = {}        # uid -> source text currently translated for that slot ("en": kept for old backups)
         self.vi = {}        # uid -> finished translation
@@ -1235,6 +1301,8 @@ class Translator:
         self._loading = threading.Lock()
         self.matcher = None                 # glossary (📚) for self.src -> self.tgt
         self.pending = 0                    # translations waiting or running (the takeaways model waits)
+        self.cloud = None                   # Claude mode: (client, model, thinking); None = on this PC
+        self.cloud_down_until = 0.0         # after a Claude failure: translate on this PC for a while
 
     def set_languages(self, src, tgt):
         self.src, self.tgt = src, tgt
@@ -1246,8 +1314,50 @@ class Translator:
             return [(self.en[u], self.vi[u]) for u in sorted(self.vi) if u in self.en]
 
     def warm(self):
-        """Load the translation model in the background, so the first sentence is not slower."""
+        """Load the translation model in the background, so the first sentence is not slower. Claude mode:
+        open the connection (and refresh the login) with a free token count instead."""
+        if self.cloud:
+            client, model, _ = self.cloud
+
+            def go():
+                try:
+                    client.messages.count_tokens(model=model, messages=[{"role": "user", "content": "hi"}])
+                except Exception:  # noqa: BLE001
+                    pass
+            threading.Thread(target=go, daemon=True).start()
+            return
         self.pool.submit(self._model)
+
+    CLOUD_SYSTEM = ("You are a live interpreter. Translate the NEW speech segment from {sl} into natural, fluent "
+                    "{tl}. It comes from automatic speech recognition: it may lack punctuation, contain "
+                    "recognition errors, or be part of a longer sentence that continues in the next segment. "
+                    "Silently fix obvious recognition errors and translate it so it reads naturally after the "
+                    "earlier part. Never repeat words that the earlier translation already covers. When a "
+                    "glossary is given, use its translations for those terms. Output ONLY the {tl} translation "
+                    "of the NEW segment: no notes, no quotes, no source text.")
+
+    def _translate_claude(self, uid, g, text, src, tgt, stream):
+        """One segment translated by Claude (with the segments before it as context). Raises on failure."""
+        client, model, thinking = self.cloud
+        with self.lock:
+            prev = [u for u in sorted(self.en) if u < uid and self.en[u]]
+            earlier = " ".join(self.en[u] for u in prev[-4:])
+            last = self.vi.get(prev[-1], "") if prev else ""
+        sl = "the speaker's language" if src == AUTO else local_ai.LANG_NAMES_EN.get(src, src)
+        tl = local_ai.LANG_NAMES_EN.get(tgt, tgt)
+        gloss = _glossary_hits(self.matcher, text) if src == self.src and tgt == self.tgt else ""
+        prompt = (f"Glossary: {gloss}\n\n" if gloss else "") + \
+            (f"Earlier speech (context only, already translated):\n{earlier}\n\n" if earlier else "") + \
+            (f"Its translation ended with:\n...{last[-200:]}\n\n" if last else "") + \
+            f"NEW segment to translate:\n{text}"
+        piece = (lambda p: self.ui_q.put(("vi_piece", (uid, g, p)))) if stream else None
+        out = claude_stream(client, self.CLOUD_SYSTEM.format(sl=sl, tl=tl), prompt, "low", piece,
+                            model=model, thinking=thinking, max_tokens=1500).strip()
+        if not stream:
+            self.ui_q.put(("vi_replace", (uid, g, out or "—")))
+        elif not out:
+            self.ui_q.put(("vi_piece", (uid, g, "—")))
+        return out
 
     def _model(self, src=None, tgt=None):
         """The translation model for src -> tgt (default: the top-bar choice), loaded once."""
@@ -1281,6 +1391,11 @@ class Translator:
             # re-translate whenever Whisper's text differs: the local model translates much better with
             # punctuation and capitals (the live draft has neither), and it costs no credit
             same = self.lang.get(ids[0]) == lang and drafts.split() == text.split()
+            if self.cloud and not same and self.lang.get(ids[0]) == lang:
+                # Claude costs credit: re-translate only when Whisper changed words, not case or punctuation
+                import difflib
+                norm = lambda t: re.sub(r"[^\w' ]", " ", t.lower()).split()
+                same = difflib.SequenceMatcher(None, norm(drafts), norm(text)).ratio() >= 0.97
             if same:                                   # draft translation is good: keep it
                 for u in ids:
                     self.en[u] = text if u == ids[0] else ""
@@ -1301,7 +1416,7 @@ class Translator:
     def _submit(self, *args):
         with self.lock:
             self.pending += 1
-        self.pool.submit(self._translate_counted, *args)
+        (self.cloud_pool if self.cloud else self.pool).submit(self._translate_counted, *args)
 
     def _translate_counted(self, *args):
         try:
@@ -1317,6 +1432,25 @@ class Translator:
             src = self.lang.get(uid, self.src)
         tgt = self.tgt
         out = ""
+        if self.cloud and src != tgt and time.time() >= self.cloud_down_until:
+            try:
+                out = self._translate_claude(uid, g, text, src, tgt, stream)
+                with self.lock:
+                    if self.gen.get(uid) == g:
+                        self.vi[uid] = out
+                return
+            except Exception as e:  # noqa: BLE001
+                local = have_mt("en" if src == AUTO else src, tgt)
+                if isinstance(e, (anthropic.AuthenticationError, anthropic.PermissionDeniedError,
+                                  anthropic.APIConnectionError)) or "credit balance" in str(e).lower():
+                    self.cloud_down_until = time.time() + 60        # don't fail every sentence: retry in 1 min
+                self.ui_q.put(("error", friendly_error(e) +
+                               (" — Đang tạm dịch trên máy." if local and src != AUTO else "")))
+                if not local or src == AUTO:
+                    self.ui_q.put(("vi_piece" if stream else "vi_replace",
+                                   (uid, g, f"[chưa dịch được: {short_error(e)}]")))
+                    return
+                stream = False                         # the local translation replaces any half-shown text
         try:
             if src == AUTO:                            # (only before Whisper said which language it is)
                 out = text
@@ -1588,6 +1722,34 @@ class Summarizer(threading.Thread):
         self.warned = False
         self.terms = []                           # glossary words in the notes' language (📚)
         self.yield_to = None                      # () -> True while live translation needs the CPU
+        self.cloud = None                         # Claude mode: the Claude client; None = on this PC
+
+    CLOUD_SYSTEM = ("You keep running KEY TAKEAWAYS in {lang} for a live talk/conversation (often a course). You "
+                    "get the takeaways already written, the end of the earlier transcript for context, the "
+                    "field's own terms when known, and the NEW part of the transcript. The transcript comes from "
+                    "live speech recognition: some words are misheard and sentences may be split. Read it as the "
+                    "speaker meant it: silently correct obvious mishearings from context and the terms. Write "
+                    "only takeaways that the NEW part adds and that are not already in the existing takeaways: "
+                    "1-5 short bullet points starting with '• ', most important first. Write each bullet as a "
+                    "clean, confident note of the idea. Never mention speech recognition, transcription errors, "
+                    "missing or unclear words. If part of the speech is too garbled to understand, leave it out. "
+                    "Small talk, logistics and side chatter are not takeaways. If the new part adds nothing worth "
+                    "noting, output exactly NONE. Output only the bullets (or NONE), in {lang}.")
+
+    def _claude(self, new, lang, used):
+        _, before = self.get_transcript(0, self.done_n)
+        prompt = ((f"<field_terms>\n{', '.join(used)}\n</field_terms>\n" if used else "") +
+                  f"<existing_takeaways>\n{(self.get_takeaways() or '')[-6000:] or '(none yet)'}\n"
+                  f"</existing_takeaways>\n"
+                  f"<earlier_transcript_end>\n{before[-3000:] or '(none)'}\n</earlier_transcript_end>\n"
+                  f"<new_transcript>\n{new}\n</new_transcript>")
+        client = self.cloud.with_options(timeout=60.0, max_retries=1)
+        self.ui_q.put(("busy", ("takeaways", "Claude đang viết Key takeaways...")))
+        try:
+            return claude_stream(client, self.CLOUD_SYSTEM.format(lang=lang), prompt, "medium",
+                                 model=SUMMARY_MODEL)
+        finally:
+            self.ui_q.put(("busy", ("takeaways", None)))
 
     def _model(self):
         if self.llm is None or self.llm_pack != self.pack:
@@ -1616,10 +1778,23 @@ class Summarizer(threading.Thread):
                 n, new = self.get_transcript(self.done_n, None)
                 if local_ai.speech_units(new) < (4 if final else 15):
                     continue
-                llm = self._model()
                 lang = local_ai.LANG_NAMES_EN.get(self.lang, "English")
                 low = new.lower()
                 used = [t for t in self.terms if t.lower() in low][:15]
+                if self.cloud:
+                    try:
+                        out = self._claude(new, lang, used)
+                        self.done_n = n
+                        bullets = local_ai.clean_bullets(out)
+                        if bullets:
+                            self.ui_q.put(("summary", bullets))
+                        self.warned = False
+                        continue
+                    except Exception as e:  # noqa: BLE001
+                        if not STORE.have(self.pack):
+                            raise
+                        self.ui_q.put(("error", friendly_error(e) + " — Key takeaways viết trên máy lần này."))
+                llm = self._model()
                 prompt = (f"Existing takeaways:\n{(self.get_takeaways() or '')[-1500:] or '(none yet)'}\n\n"
                           f"NEW part of the transcript:\n{new[-6000:]}\n\n" +
                           (f"Terms of the field (write them exactly like this): {', '.join(used)}\n\n"
@@ -1644,7 +1819,8 @@ class Summarizer(threading.Thread):
             except Exception as e:  # noqa: BLE001  (done_n unchanged -> try again next round)
                 if not self.warned:
                     self.warned = True
-                    self.ui_q.put(("error", f"Key takeaways: {str(e)[:160]}"))
+                    msg = friendly_error(e) if isinstance(e, anthropic.APIError) else str(e)[:160]
+                    self.ui_q.put(("error", f"Key takeaways: {msg}"))
 
 
 # =====================================================================
@@ -1699,6 +1875,12 @@ class MainWindow:
         cfg = load_config()
         menu_style = dict(font=("Segoe UI", 9), bg="#3a3a3a", fg="#ddd", activebackground="#4a4a4a",
                           activeforeground="white", relief="flat", highlightthickness=0, bd=0)
+        # mode: on this PC (offline) or Claude (translation + takeaways by Claude, needs internet + login)
+        self.mode_var = tk.StringVar(value=cfg.get("mode") if cfg.get("mode") in MODES else MODE_LOCAL)
+        self.mode_menu = tk.OptionMenu(top, self.mode_var, *MODES, command=self.set_mode)
+        self.mode_menu.config(**menu_style)
+        self.mode_menu["menu"].config(font=("Segoe UI", 9))
+        self.mode_menu.pack(side="right", padx=(0, 4), pady=5)
         # ⚙ menu: language packs, takeaways model, Output Folder, Claude login
         self.gear = tk.Menubutton(top, text="⚙", font=("Segoe UI Emoji", 11), relief="flat", bg="#2b2b2b",
                                   fg="#ddd", activebackground="#444", activeforeground="white", cursor="hand2")
@@ -1898,7 +2080,7 @@ class MainWindow:
             self.translator.warm()
         self.summarizer = Summarizer(self.ui_q, self.transcript_range, lambda: self.last_summary)
         self.summarizer.lang = self.tgt_lang
-        self.summarizer.yield_to = lambda: self.translator.pending > 0
+        self.summarizer.yield_to = lambda: self.translator.pending > 0 and not self.translator.cloud
         self.summarizer.pack = cfg.get("takeaways_pack") if cfg.get("takeaways_pack") in local_ai.LLM_PACKS else             local_ai.LLM_PACKS[0]
         self.chatter = Chatter(client, self.ui_q, self._chat_context)
         self.recognizer.start()
@@ -1915,6 +2097,8 @@ class MainWindow:
         self.root.after(400, self._reopen_last)
         self.root.after(60_000, self._autosave_tick)
         self.root.after(300, self._auto_login)            # Claude panel only; everything else works offline
+        if self.cloud_mode():                      # Claude mode without a remembered login: say so (ON asks)
+            self.root.after(4000, lambda: self.client is None and self.set_mode(self.mode_var.get(), quiet=True))
         self.root.after(1500, self._first_run_packs)
 
     def _place_sashes(self):
@@ -2139,6 +2323,44 @@ class MainWindow:
         self.chatter.set_client(client)
         if not quiet:
             self.status.config(text="✓ Đã đăng nhập Claude.", fg="#7ee2a8")
+        if MODES.get(self.mode_var.get()):
+            self.set_mode(self.mode_var.get(), quiet=quiet)
+
+    def cloud_mode(self):
+        """Claude translates and writes the takeaways (chosen in the top bar)."""
+        return MODES.get(self.mode_var.get()) is not None
+
+    def set_mode(self, name, quiet=False):
+        """Top-bar mode: on this PC (offline) or Claude. Claude needs a login: asked now if there is none."""
+        cfg = load_config()
+        cfg["mode"] = name
+        save_config(cfg)
+        self._set_pane_titles()
+        choice = MODES.get(name)
+        if choice and self.client is None:
+            self.translator.cloud = self.summarizer.cloud = None
+            self.status.config(text="Chế độ Claude cần đăng nhập — tạm thời dịch trên máy.", fg="#ffd479")
+            if not quiet:
+                self.login_claude()
+            return
+        if choice:
+            model, thinking = choice
+            self.translator.cloud = (self.client, model, thinking)
+            self.translator.cloud_down_until = 0.0
+            self.summarizer.cloud = self.client
+            if not quiet:
+                self.status.config(text=f"☁ Claude dịch và viết Key takeaways ({model.split('-')[1].title()}) — "
+                                        "cần internet. Nghe vẫn chạy trên máy.", fg="#7ee2a8")
+            if self.on:
+                self.translator.warm()
+        else:
+            self.translator.cloud = self.summarizer.cloud = None
+            if not quiet:
+                self.status.config(text="💻 Mọi thứ chạy trên máy, không cần internet.", fg="#ddd")
+            if self.missing_packs() or STORE.missing([self.summarizer.pack]):
+                self.ensure_packs(start=False)
+            elif self.src_lang != self.tgt_lang:
+                self.translator.warm()
 
     def login_claude(self, then=None):
         """The login window (Claude account or API key), over the main window."""
@@ -2173,6 +2395,10 @@ class MainWindow:
                 pass
         self.client = None
         self.chatter.set_client(None)
+        self.translator.cloud = self.summarizer.cloud = None
+        if self.cloud_mode():
+            self.mode_var.set(MODE_LOCAL)
+            self.set_mode(MODE_LOCAL, quiet=True)
         self.status.config(text="Đã đăng xuất Claude. Nghe, dịch và Key takeaways vẫn chạy trên máy.", fg="#ddd")
 
     # ---- Backup / Restore of the whole session ----
@@ -3148,9 +3374,11 @@ class MainWindow:
         src, tgt = self.src_lang, self.tgt_lang
         self.left.head.config(text="Lời nói (tự nhận diện ngôn ngữ)" if src == AUTO else
                               f"{lang_name(src)} (nhận diện giọng nói)")
-        self.right.head.config(text=f"{lang_name(tgt)} (bản dịch trên máy)" if src != tgt else
-                               f"{lang_name(tgt)} (cùng ngôn ngữ, không cần dịch)")
-        self.root.title(f"Live Translator v{APP_VERSION} — {lang_name(src)} → {lang_name(tgt)} (offline)")
+        cloud = self.cloud_mode()
+        self.right.head.config(text=f"{lang_name(tgt)} ({'Claude dịch' if cloud else 'bản dịch trên máy'})"
+                               if src != tgt else f"{lang_name(tgt)} (cùng ngôn ngữ, không cần dịch)")
+        self.root.title(f"Live Translator v{APP_VERSION} — {lang_name(src)} → {lang_name(tgt)} "
+                        f"({'Claude' if cloud else 'offline'})")
 
     def set_languages(self, src=None, tgt=None):
         """New language choice from the top bar (remembered). Listening goes on with the new models."""
@@ -3190,6 +3418,8 @@ class MainWindow:
         """(packs needed to listen and translate, the takeaways pack) for the current choice."""
         need = local_ai.Store.needed(self.src_lang, self.tgt_lang)
         need = [p for p in need if p not in ("small.en", "whisper-medium")]      # Cao is asked on its own
+        if self.cloud_mode():                         # Claude translates and writes the takeaways
+            return [p for p in need if p not in local_ai.MT_PACKS], None
         return need, self.summarizer.pack
 
     def missing_packs(self):
@@ -3202,7 +3432,7 @@ class MainWindow:
         `start`: press ON by itself when they are here."""
         from tkinter import messagebox
         need, take = self.needed_packs()
-        todo = STORE.missing(need + [take])
+        todo = STORE.missing(need + ([take] if take else []))
         todo = [p for p in todo if p not in self._dl_queue and p != self._dl_current]
         if not todo:
             if self._dl_current or self._dl_queue:       # already downloading: start when it is done
@@ -3236,7 +3466,7 @@ class MainWindow:
     def _first_run_packs(self):
         """At start: if the chosen languages still need packs, offer them once per language pair."""
         need, take = self.needed_packs()
-        if not STORE.missing(need + [take]):
+        if not STORE.missing(need + ([take] if take else [])):
             return
         cfg = load_config()
         key = f"{self.src_lang}>{self.tgt_lang}"
@@ -3332,7 +3562,7 @@ class MainWindow:
         if self.chatter.client is not None:
             m.add_command(label="Đăng xuất Claude", command=self.logout)
         else:
-            m.add_command(label="Đăng nhập Claude (chỉ khung hỏi Claude cần internet)...",
+            m.add_command(label="Đăng nhập Claude (khung hỏi Claude và chế độ ☁ Claude)...",
                           command=self.login_claude)
 
     # ------------------------------------------------------------ 📚 specialist documents and glossary
@@ -3727,7 +3957,7 @@ class MainWindow:
             return
         tree = self._packs_tree
         need, take = self.needed_packs()
-        need_all = need + [take]
+        need_all = need + ([take] if take else [])
         for pid in local_ai.PACKS:
             if pid == self._dl_current:
                 state = f"⬇ đang tải {self._dl_progress}%"
@@ -3752,6 +3982,9 @@ class MainWindow:
             return
         if not self.on and self.missing_packs():
             self.ensure_packs(start=True)             # download first (asks), then starts by itself
+            return
+        if not self.on and self.cloud_mode() and self.client is None:
+            self.login_claude(then=self.toggle_onoff)    # Claude mode: log in, then start
             return
         self.on = not self.on
         if self.on:
